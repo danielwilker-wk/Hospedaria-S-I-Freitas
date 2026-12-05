@@ -46,7 +46,7 @@ export default function FichaHospedePage() {
         .from('stays')
         .select(`
           *,
-          rooms(number, room_types(name)),
+          rooms(number, room_types(name, individual_price, duplo_price)),
           guests(full_name, surname, nationality, document_number, phone)
         `)
         .eq('id', id)
@@ -105,6 +105,45 @@ export default function FichaHospedePage() {
     setSaving(false)
   }
 
+  // ---- Diferença de quarto (individual → duplo) ----
+  const [showDif, setShowDif] = useState(false)
+  const [difSaving, setDifSaving] = useState(false)
+  const [difErro, setDifErro] = useState('')
+  const [dif, setDif] = useState({ amount: '', noites: '1', paid_now: true, method: 'numerario', bank: 'BIC', set_duplo: true })
+
+  const rt = stay?.rooms?.room_types
+  const diffNoite = rt ? Math.max(0, Number(rt.duplo_price ?? 0) - Number(rt.individual_price ?? 0)) : 0
+
+  function mudarNoites(n: string) {
+    const v = Math.max(1, Number(n) || 1)
+    setDif(p => ({ ...p, noites: String(v), amount: diffNoite > 0 ? String(diffNoite * v) : p.amount }))
+  }
+
+  async function registarDiferenca(e: React.FormEvent) {
+    e.preventDefault()
+    setDifErro('')
+    const valor = Number(dif.amount)
+    if (!valor || valor <= 0) { setDifErro('Indique o valor da diferença.'); return }
+    const forma = dif.paid_now
+      ? `PAGO AGORA em ${dif.method === 'numerario' ? 'numerário' : dif.method === 'tpa' ? `TPA ${dif.bank}` : `transferência ${dif.bank}`}`
+      : 'a pagar no check-out'
+    if (!window.confirm(`Quarto ${stay.rooms?.number}: registar diferença de ${valor.toLocaleString('pt-AO')} Kz (${forma})${dif.set_duplo ? ' e passar a ocupação para duplo' : ''}?`)) return
+    setDifSaving(true)
+    const supabase = createClient()
+    const { error } = await supabase.rpc('registar_diferenca_quarto', {
+      p_stay_id: id,
+      p_amount: valor,
+      p_paid_now: dif.paid_now,
+      p_method: dif.paid_now ? dif.method : null,
+      p_bank: dif.paid_now && dif.method !== 'numerario' ? dif.bank : null,
+      p_set_duplo: dif.set_duplo,
+      p_descricao: `Diferença de quarto (individual → duplo) · ${dif.noites} noite(s)`,
+    })
+    setDifSaving(false)
+    if (error) { setDifErro(error.message); return }
+    window.location.reload()
+  }
+
   if (loading) return (
     <div className="flex items-center justify-center h-64">
       <p className="text-ink-muted text-sm">A carregar...</p>
@@ -151,6 +190,79 @@ export default function FichaHospedePage() {
             {(Number(stay.amount_due) + pendingTotal).toLocaleString('pt-AO')} Kz
           </p>
         </div>
+      </div>
+
+      {/* Diferença de quarto */}
+      <div className="card space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-sm font-semibold text-ink">Diferença de quarto</h2>
+            <p className="text-xs text-ink-muted">
+              Hóspede entrou como individual e passou a duplo (visitas)?
+              {diffNoite > 0 && ` Diferença por noite: ${diffNoite.toLocaleString('pt-AO')} Kz.`}
+            </p>
+          </div>
+          {!showDif && (
+            <button onClick={() => { setShowDif(true); setDif(p => ({ ...p, amount: diffNoite > 0 ? String(diffNoite) : '' })) }}
+              className="btn-secondary text-sm">Registar diferença</button>
+          )}
+        </div>
+        {showDif && (
+          <form onSubmit={registarDiferenca} className="space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="label">Noites a cobrar</label>
+                <input type="number" min="1" className="input" value={dif.noites} onChange={e => mudarNoites(e.target.value)} />
+              </div>
+              <div>
+                <label className="label">Valor da diferença (Kz)</label>
+                <input type="number" min="0" required className="input" value={dif.amount}
+                  onChange={e => setDif(p => ({ ...p, amount: e.target.value }))} />
+              </div>
+            </div>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setDif(p => ({ ...p, paid_now: true }))}
+                className={`flex-1 py-2 rounded-lg text-sm font-medium ${dif.paid_now ? 'bg-green-500 text-white' : 'bg-surface-muted text-ink-muted'}`}>
+                Pago agora
+              </button>
+              <button type="button" onClick={() => setDif(p => ({ ...p, paid_now: false }))}
+                className={`flex-1 py-2 rounded-lg text-sm font-medium ${!dif.paid_now ? 'bg-brand-500 text-white' : 'bg-surface-muted text-ink-muted'}`}>
+                Pagar no check-out
+              </button>
+            </div>
+            {dif.paid_now && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="label">Método</label>
+                  <select className="input" value={dif.method} onChange={e => setDif(p => ({ ...p, method: e.target.value }))}>
+                    <option value="numerario">Numerário</option>
+                    <option value="tpa">TPA</option>
+                    <option value="transferencia">Transferência</option>
+                  </select>
+                </div>
+                {dif.method !== 'numerario' && (
+                  <div>
+                    <label className="label">Banco</label>
+                    <select className="input" value={dif.bank} onChange={e => setDif(p => ({ ...p, bank: e.target.value }))}>
+                      {['BIC', 'BAI', 'BFA', 'BCI', 'BNI', 'ATLANTICO'].map(b => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+            )}
+            {stay.occupancy === 'individual' && (
+              <label className="flex items-center gap-2 text-sm text-ink">
+                <input type="checkbox" checked={dif.set_duplo} onChange={e => setDif(p => ({ ...p, set_duplo: e.target.checked }))} />
+                Passar a ocupação do quarto para duplo
+              </label>
+            )}
+            {difErro && <p className="text-sm text-red-600">{difErro}</p>}
+            <div className="flex gap-2">
+              <button type="submit" disabled={difSaving} className="btn-primary flex-1">{difSaving ? 'A guardar...' : 'Guardar diferença'}</button>
+              <button type="button" onClick={() => setShowDif(false)} className="btn-secondary flex-1">Cancelar</button>
+            </div>
+          </form>
+        )}
       </div>
 
       {/* Dados do hóspede */}

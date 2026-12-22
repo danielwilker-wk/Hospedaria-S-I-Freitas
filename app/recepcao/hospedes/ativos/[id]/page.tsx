@@ -60,10 +60,29 @@ export default function FichaHospedePage() {
 
       setStay(stayData)
       setCharges(chargesData ?? [])
+
+      // Conta da empresa (para estadias a crédito): pagamentos já feitos pela empresa e consumos a crédito
+      const [{ data: pays }, { data: rs }, { data: bs }] = await Promise.all([
+        supabase.from('payments').select('amount, paid_by_company').eq('source_id', id),
+        supabase.from('restaurant_sales').select('value, company_id').eq('stay_id', id),
+        supabase.from('bar_sales').select('company_id, bar_sale_items(subtotal)').eq('stay_id', id),
+      ])
+      setEmpPago((pays ?? []).filter((p: any) => p.paid_by_company).reduce((s: number, p: any) => s + Number(p.amount), 0))
+      setEmpConsumos(
+        (rs ?? []).filter((r: any) => r.company_id).reduce((s: number, r: any) => s + Number(r.value), 0) +
+        (bs ?? []).filter((b: any) => b.company_id).reduce((s: number, b: any) => s + (b.bar_sale_items ?? []).reduce((a: number, i: any) => a + Number(i.subtotal), 0), 0)
+      )
       setLoading(false)
     }
     load()
   }, [id, router])
+
+  const [empPago, setEmpPago] = useState(0)
+  const [empConsumos, setEmpConsumos] = useState(0)
+  const [showEmp, setShowEmp] = useState(false)
+  const [empSaving, setEmpSaving] = useState(false)
+  const [empErro, setEmpErro] = useState('')
+  const [emp, setEmp] = useState({ amount: '', method: 'transferencia', bank: 'BIC' })
 
   const pendingTotal = charges.filter(c => !c.paid_now).reduce((sum, c) => sum + Number(c.amount), 0)
   const paidTotal = charges.filter(c => c.paid_now).reduce((sum, c) => sum + Number(c.amount), 0)
@@ -144,6 +163,34 @@ export default function FichaHospedePage() {
     window.location.reload()
   }
 
+  // ---- Conta da empresa: total acumulado até agora e pagamentos adiantados ----
+  const diaDe = (t: Date) => { const x = new Date(t.getTime() - 12 * 60 * 60 * 1000); return new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime() }
+  const diariasAteAgora = stay
+    ? Math.max(1, Math.round((diaDe(stay.check_out_at ? new Date(stay.check_out_at) : new Date()) - diaDe(new Date(stay.check_in_at))) / 86400000) + 1)
+    : 1
+  const empHospedagem = stay ? diariasAteAgora * Number(stay.room_value ?? 0) : 0
+  const empOutros = charges.filter(c => !c.paid_now && c.company_id).reduce((s, c) => s + Number(c.amount), 0)
+  const empTotal = empHospedagem + empConsumos + empOutros
+  const empEmAberto = Math.max(0, empTotal - empPago)
+
+  async function registarPagamentoParcialEmpresa(e: React.FormEvent) {
+    e.preventDefault()
+    setEmpErro('')
+    const valor = Number(emp.amount)
+    if (!valor || valor <= 0) { setEmpErro('Indique o valor.'); return }
+    const forma = emp.method === 'numerario' ? 'numerário' : emp.method === 'tpa' ? `TPA ${emp.bank}` : `transferência ${emp.bank}`
+    if (!window.confirm(`A empresa pagou ${valor.toLocaleString('pt-AO')} Kz por ${forma} (pagamento parcial da conta do quarto ${stay.rooms?.number}). Confirmar?`)) return
+    setEmpSaving(true)
+    const supabase = createClient()
+    const { error } = await supabase.rpc('registar_adiantamento_empresa', {
+      p_stay_id: id, p_amount: valor, p_method: emp.method,
+      p_bank: emp.method === 'numerario' ? null : emp.bank,
+    })
+    setEmpSaving(false)
+    if (error) { setEmpErro(error.message); return }
+    window.location.reload()
+  }
+
   if (loading) return (
     <div className="flex items-center justify-center h-64">
       <p className="text-ink-muted text-sm">A carregar...</p>
@@ -191,6 +238,62 @@ export default function FichaHospedePage() {
           </p>
         </div>
       </div>
+
+      {/* Conta da empresa (estadias a crédito) */}
+      {stay.billed_to === 'empresa' && stay.status === 'ativo' && (
+        <div className="card space-y-3 border-brand-200">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">Conta da empresa</h2>
+              <p className="text-xs text-ink-muted">Pagamentos parciais da empresa por conta das diárias já consumidas, enquanto o hóspede continua (ex.: pelo menos 50% do total).</p>
+            </div>
+            {!showEmp && (
+              <button onClick={() => { setShowEmp(true); setEmp(p => ({ ...p, amount: empEmAberto > 0 ? String(Math.round(empEmAberto / 2)) : '' })) }}
+                className="btn-secondary text-sm">Registar pagamento da empresa</button>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-3 text-center">
+            <div><p className="text-xs text-ink-muted">Total até agora</p><p className="font-bold text-ink">{empTotal.toLocaleString('pt-AO')} Kz</p></div>
+            <div><p className="text-xs text-ink-muted">Já pago pela empresa</p><p className="font-bold text-green-600">{empPago.toLocaleString('pt-AO')} Kz</p></div>
+            <div><p className="text-xs text-ink-muted">Em aberto</p><p className="font-bold text-brand-500">{empEmAberto.toLocaleString('pt-AO')} Kz</p></div>
+          </div>
+          <p className="text-xs text-ink-muted">
+            {diariasAteAgora} diária(s) × {Number(stay.room_value).toLocaleString('pt-AO')} Kz
+            {empConsumos + empOutros > 0 ? ` + consumos ${(empConsumos + empOutros).toLocaleString('pt-AO')} Kz` : ''}. Valor estimado; o total final fecha no check-out.
+          </p>
+          {showEmp && (
+            <form onSubmit={registarPagamentoParcialEmpresa} className="space-y-3">
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="label">Valor pago (Kz)</label>
+                  <input type="number" min="0" required className="input" value={emp.amount} onChange={e => setEmp(p => ({ ...p, amount: e.target.value }))} />
+                </div>
+                <div>
+                  <label className="label">Método</label>
+                  <select className="input" value={emp.method} onChange={e => setEmp(p => ({ ...p, method: e.target.value }))}>
+                    <option value="transferencia">Transferência</option>
+                    <option value="tpa">TPA</option>
+                    <option value="numerario">Numerário</option>
+                  </select>
+                </div>
+                {emp.method !== 'numerario' && (
+                  <div>
+                    <label className="label">Banco</label>
+                    <select className="input" value={emp.bank} onChange={e => setEmp(p => ({ ...p, bank: e.target.value }))}>
+                      {['BIC', 'BAI', 'BFA', 'BCI', 'BNI', 'ATLANTICO'].map(b => <option key={b} value={b}>{b}</option>)}
+                    </select>
+                  </div>
+                )}
+              </div>
+              {empErro && <p className="text-sm text-red-600">{empErro}</p>}
+              <div className="flex gap-2">
+                <button type="submit" disabled={empSaving} className="btn-primary flex-1">{empSaving ? 'A guardar...' : 'Guardar pagamento'}</button>
+                <button type="button" onClick={() => setShowEmp(false)} className="btn-secondary flex-1">Cancelar</button>
+              </div>
+            </form>
+          )}
+        </div>
+      )}
 
       {/* Diferença de quarto */}
       <div className="card space-y-3">
